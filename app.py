@@ -1,6 +1,7 @@
 """Dashboard Streamlit do Lab05 — Experimento em Software Real (npm × pnpm × Yarn × Bun).
 
-Quatro abas: Todos × npm · Yarn × Yarn · Adoção × desempenho · Impacto (+ seção de método e links).
+Abas: Apresentação (o estudo em 10 minutos, na ordem das falas) · Todos × npm · Yarn × Yarn ·
+Adoção × desempenho · Impacto · Método & Links.
 Lê o dataset congelado pela validação (`data/processed/runs_all.csv`, T13). Sem ele, junta a coleta
 em `data/raw/<maquina>/runs.csv` via `schema.load_runs()`, que deixa de fora o piloto e o
 sintético. Enquanto ela não existe, mostra o piloto (ou, sem piloto, o CSV sintético) com aviso
@@ -23,6 +24,7 @@ import streamlit as st  # noqa: E402
 
 import adoption  # noqa: E402
 import figures  # noqa: E402
+import impact  # noqa: E402
 import stats  # noqa: E402
 from config import (  # noqa: E402
     ALPHA,
@@ -38,6 +40,7 @@ from config import (  # noqa: E402
 from schema import load_dataset, load_runs  # noqa: E402
 
 TABS = (
+    "Apresentação",
     "Todos × npm",
     "Yarn × Yarn",
     "Adoção × desempenho",
@@ -799,20 +802,306 @@ def render_tab_adoption(df: pd.DataFrame) -> None:
 
 
 def render_tab_impact(df: pd.DataFrame) -> None:
-    """Aba 4: Impacto prático (horas e custo em CI + espaço em disco)."""
-    st.subheader("Impacto Prático (CI e Máquina do Desenvolvedor)")
-    st.info(
-        "**Aba preparada para a S03 (T20 `#117`):** "
-        "Traduzirá os speedups validados na coleta completa para horas economizadas e custo mensal "
-        "em GitHub Actions, além da pegada total em disco (`disk_mb + cache_mb`) para múltiplos projetos."
+    """Aba 4: Impacto prático — horas e custo em CI + disco na máquina do dev (T20, #117)."""
+    st.subheader("Impacto Prático: CI (Lead Time e Custo) e Disco do Desenvolvedor")
+    st.markdown(
+        "Traduz as medianas medidas para dois cenários concretos: execução recorrente em "
+        "**GitHub Actions** (conexão direta com o *lead time* de CI do Lab03) e acúmulo de "
+        "espaço em disco na máquina de desenvolvimento."
     )
-    desc_disk = stats.describe(df, metric="footprint_mb")
-    if not desc_disk.empty:
-        st.markdown("#### Prévia da Pegada Total em Disco (`disk_mb + cache_mb`, em MB)")
-        pivot = desc_disk.pivot_table(
-            index="manager", columns=["project", "scenario"], values="median"
+
+    col_p, col_s, col_r, col_d, col_n = st.columns([1.2, 1.2, 1.8, 1.0, 1.0])
+    with col_p:
+        project = st.selectbox(
+            "Projeto de referência",
+            options=list(PROJECTS),
+            index=list(PROJECTS).index(impact.DEFAULT_PROJECT),
+            format_func=lambda p: PROJECTS[p]["label"],
+            key="impact_project",
         )
-        st.dataframe(pivot.round(1), width="stretch")
+    with col_s:
+        scenario = st.selectbox(
+            "Cenário no CI",
+            options=["ci", "warm-cache", "cold"],
+            index=0,
+            format_func=lambda s: SCENARIOS[s]["label"],
+            key="impact_scenario",
+        )
+    with col_r:
+        runner_key = st.selectbox(
+            "Runner (preço/min GitHub Actions)",
+            options=list(impact.RUNNER_RATES_USD_PER_MIN),
+            format_func=lambda k: impact.RUNNER_RATES_USD_PER_MIN[k][0],
+            key="impact_runner",
+        )
+        _, rate_usd = impact.RUNNER_RATES_USD_PER_MIN[runner_key]
+    with col_d:
+        runs_day = st.number_input(
+            "Builds / dia útil",
+            min_value=1,
+            max_value=500,
+            value=impact.DEFAULT_RUNS_PER_DAY,
+            step=5,
+            key="impact_runs_day",
+        )
+    with col_n:
+        n_projects = st.number_input(
+            "Projetos no disco (dev)",
+            min_value=1,
+            max_value=50,
+            value=impact.DEFAULT_DEV_PROJECTS,
+            step=1,
+            key="impact_n_projects",
+        )
+
+    ci_df = impact.ci_impact_table(
+        df,
+        project=project,
+        scenario=scenario,
+        runs_per_day=int(runs_day),
+        days_per_month=impact.DEFAULT_WORKDAYS_PER_MONTH,
+        rate_per_min_usd=rate_usd,
+    )
+    sharing = st.radio(
+        "Projetos no disco do dev",
+        options=list(impact.DISK_SHARING),
+        format_func=lambda k: impact.DISK_SHARING[k],
+        horizontal=True,
+        key="impact_sharing",
+        help="Os dois extremos. Na prática, projetos da mesma máquina dividem parte das versões.",
+    )
+    disk_df = impact.disk_impact_table(
+        df,
+        project=project,
+        scenario="ci",
+        n_projects=int(n_projects),
+        sharing=sharing,
+    )
+
+    if not ci_df.empty:
+        best_ci = ci_df.iloc[0]
+        pnpm_row = ci_df[ci_df["manager"] == "pnpm"].iloc[0]
+        npm_row = ci_df[ci_df["manager"] == CONTROL].iloc[0]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            f"Mais rápido ({best_ci['label']})",
+            f"{_num(best_ci['hours_month'], 2)} h/mês",
+            delta=f"{_num(-best_ci['saved_hours_month'], 2)} h vs. npm",
+            delta_color="inverse",
+        )
+        k2.metric(
+            "pnpm × npm (horas/mês)",
+            f"{_num(pnpm_row['hours_month'], 2)} h",
+            delta=f"-{_num(pnpm_row['saved_hours_month'], 2)} h/mês",
+            delta_color="inverse",
+        )
+        k3.metric(
+            f"Economia direta ({best_ci['label']})",
+            f"US$ {_num(best_ci['saved_usd_month'], 2)}/mês",
+            delta=f"npm gasta US$ {_num(npm_row['cost_usd_month'], 2)}",
+            delta_color="off",
+        )
+        if not disk_df.empty:
+            pnpm_d = disk_df[disk_df["manager"] == "pnpm"].iloc[0]
+            classic_d = disk_df[disk_df["manager"] == "yarn-classic"].iloc[0]
+            k4.metric(
+                f"Disco ({int(n_projects)} projetos): pnpm × Yarn Classic",
+                f"{_num(pnpm_d['total_gb'], 2)} GB",
+                delta=f"Classic: {_num(classic_d['total_gb'], 2)} GB",
+                delta_color="off",
+            )
+
+    col_ci, col_disk = st.columns(2)
+    with col_ci:
+        if not ci_df.empty:
+            st.plotly_chart(figures.fig_impact_ci(ci_df), width="stretch")
+    with col_disk:
+        if not disk_df.empty:
+            st.plotly_chart(figures.fig_impact_disk(disk_df, int(n_projects), sharing), width="stretch")
+
+    if not ci_df.empty:
+        st.markdown(
+            f"#### Estimativa detalhada — {PROJECTS[project]['label']} "
+            f"({int(runs_day)} builds/dia × {impact.DEFAULT_WORKDAYS_PER_MONTH} dias = "
+            f"{int(runs_day) * impact.DEFAULT_WORKDAYS_PER_MONTH} execuções/mês)"
+        )
+        view_ci = pd.DataFrame({
+            "Gerenciador": ci_df["label"],
+            "Mediana (s)": ci_df["median_s"].round(2),
+            "Speedup vs. npm": ci_df["speedup_vs_ctrl"].map(lambda v: f"{_num(v, 2)}×"),
+            "Horas/mês": ci_df["hours_month"].round(2),
+            "Economia vs. npm (h/mês)": ci_df["saved_hours_month"].round(2),
+            "Custo/mês (US$)": ci_df["cost_usd_month"].round(2),
+            "Economia/mês (US$)": ci_df["saved_usd_month"].round(2),
+        })
+        st.dataframe(view_ci, width="stretch", hide_index=True)
+
+    if not disk_df.empty:
+        with st.expander(f"Ver tabela de disco para {int(n_projects)} projetos ({PROJECTS[project]['label']})"):
+            view_d = pd.DataFrame({
+                "Gerenciador": disk_df["label"],
+                "Projeto (MB)": disk_df["project_mb"].round(1),
+                "Cache compartilhado (MB)": disk_df["cache_mb"].round(1),
+                f"Total {int(n_projects)} projetos (GB)": disk_df["total_gb"].round(2),
+                "Economia vs. npm (GB)": disk_df["saved_gb_vs_ctrl"].round(2),
+            })
+            st.dataframe(view_d, width="stretch", hide_index=True)
+            st.caption(
+                "Com as mesmas versões, o cache é um só: o `npm` e o Yarn copiam os pacotes para "
+                "cada projeto, e o `pnpm` e o `Bun` não repetem nada, porque o `node_modules` deles "
+                "é feito de *hard links* para o store (os mesmos arquivos). Com versões todas "
+                "diferentes, projeto e cache se multiplicam pelo nº de projetos em todos. A "
+                "realidade fica entre os dois."
+            )
+
+    st.caption(
+        f"Fonte de preços: [GitHub Actions Billing]({impact.GHA_SOURCE_URL}) "
+        f"(acesso em {impact.GHA_ACCESS_DATE})."
+    )
+
+    st.markdown("#### O que não dá para afirmar a partir desta estimativa")
+    st.warning(
+        "1. **Windows 11 local ≠ runner Linux de CI:** Todas as medições foram feitas em máquinas "
+        "Windows 11 (NTFS + Defender); em runners Linux (mais comuns e a US\\$ 0,006/min), o custo "
+        "por arquivo criado é menor, então a diferença absoluta em segundos muda.\n"
+        "2. **Amostra de apenas 3 projetos e 3 máquinas:** `express-api`, `react-vite` e `next-app` "
+        "são projetos pequenos/médios sem monorepos; os ganhos em código legado maior podem divergir.\n"
+        "3. **Instalação é só parte do pipeline:** Checkout, lint, testes e build continuam iguais. "
+        "Além disso, o GitHub Actions **arredonda cada job para cima no minuto inteiro**: em pipelines "
+        "curtos, economizar alguns segundos melhora o *lead time* de feedback, mas pode não reduzir "
+        "a fatura de minutos.\n"
+        "4. **Repositórios públicos e franquia incluída:** Runners padrão são gratuitos em "
+        "repositórios públicos, e planos privados têm cota mensal incluída — a economia financeira "
+        "direta só aparece acima da franquia."
+    )
+
+
+# Números citados nas falas que não saem do dataset (fonte e data no artigo e no APRESENTACAO.md).
+SO_SURVEY_2025 = {"node": 0.487, "npm": 0.568}
+
+REUSE_LABS = (
+    ("Lab01", "Coleta automatizada por API com limite de requisições; Kanban no GitHub Projects",
+     "Série de downloads da RQ4; sprints e issues"),
+    ("Lab02", "Desenho com tratamentos, sorteio e repetição", "6 tratamentos, ordem sorteada a cada repetição"),
+    ("Lab03", "DORA: a instalação é uma etapa do lead time", "Aba Impacto (horas de CI por mês)"),
+    ("Lab04", "Escolha do teste, simulação de poder, bootstrap e dashboard publicado",
+     "Wilcoxon + Holm, 10 repetições por poder, IC do speedup, este app"),
+    ("Novo", "Registry local, CPU, memória e disco por inode, promessas dos fabricantes",
+     "Abas Todos × npm e Yarn × Yarn"),
+)
+
+SEVEN_CATEGORIES = (
+    ("Natureza", "Aplicada"),
+    ("Objetivos", "Explicativa quanto ao efeito, descritiva quanto ao mecanismo"),
+    ("Abordagem", "Quantitativa"),
+    ("Procedimentos", "Experimental (caminho 1) e documental (caminho 2)"),
+    ("Tempo", "Transversal (caminho 1) e longitudinal (caminho 2)"),
+    ("Controle", "Alto no caminho 1, com três desvios registrados; nulo no caminho 2"),
+    ("Nível de evidência", "Alto dentro do escopo, no nível da máquina; baixo no caminho 2"),
+)
+
+
+def _pct(v: float) -> str:
+    return f"{v:.1%}".replace(".", ",")
+
+
+def render_tab_presentation(df: pd.DataFrame) -> None:
+    """Aba 0: o estudo em 10 minutos, na ordem das falas do APRESENTACAO.md (#122–#124)."""
+    st.subheader("O estudo em 10 minutos")
+    st.caption(
+        "Um bloco por fala, na ordem da apresentação. Cada número sai dos dados carregados (exceto "
+        "o Stack Overflow Survey) e cada bloco diz em que aba estão os detalhes. Roteiro falado: "
+        "`APRESENTACAO.md`."
+    )
+    vs_ctrl = stats.compare_to_control(df, metric="wall_s")
+    if vs_ctrl.empty:
+        st.info("Sem comparações contra o npm nos dados carregados.")
+        return
+
+    # ------------------------------------------------------------ 1. software e coleta
+    st.markdown("### 1 · O software e como medimos")
+    n_machines = df["machine"].nunique()
+    n_fail = int(((df["exit_code"] != 0) | ~df["build_ok"].astype(bool)).sum())
+    c = st.columns(4)
+    c[0].metric("Usam Node.js", _pct(SO_SURVEY_2025["node"]),
+                help="Stack Overflow Developer Survey 2025, todos os respondentes.")
+    c[1].metric("Usam npm", _pct(SO_SURVEY_2025["npm"]),
+                help="Stack Overflow Developer Survey 2025: 2ª ferramenta mais usada, atrás do Docker.")
+    c[2].metric("Instalações medidas", f"{len(df):,}".replace(",", "."),
+                delta=f"{n_fail} falhas", delta_color="off")
+    c[3].metric("Desenho", f"{len(MANAGERS)} × {len(SCENARIOS)} × {len(PROJECTS)} × 10",
+                delta=f"em {n_machines} máquinas (blocos)", delta_color="off",
+                help="Gerenciadores × cenários × projetos × repetições por máquina.")
+    st.markdown(
+        "- **Windows 11, ambiente portátil:** Node e os gerenciadores numa pasta só, versões fixadas "
+        "e conferidas por hash, nada instalado no sistema.\n"
+        "- **Registry local (Verdaccio)** com o mesmo storage nas 3 máquinas: a rede de casa sai da "
+        "medição e a árvore instalada é idêntica em todas as células.\n"
+        "- **Checagem contra o registry público (#116):** o ranking não muda; no cenário a frio o "
+        "Verdaccio era gargalo, então lá os ganhos de quem baixa em paralelo estão subestimados."
+    )
+    with st.expander("O que veio dos labs anteriores e o que é novo"):
+        st.dataframe(pd.DataFrame(REUSE_LABS, columns=["Lab", "O que voltou", "Onde aparece"]),
+                     width="stretch", hide_index=True)
+
+    # ------------------------------------------------------------ 2. pergunta e método
+    st.markdown("### 2 · Pergunta, método e o que dá para afirmar")
+    st.markdown(
+        "**Quanto tempo e quanto disco cada gerenciador gasta para instalar projetos Node reais no "
+        "Windows?** RQ1: todos × npm · RQ2: Yarn × Yarn · RQ3: promessas × medido · "
+        "RQ4: adoção × desempenho. Hipóteses bicaudais sobre a mediana, α = 0,05: Wilcoxon "
+        "pareado + Holm, Friedman, δ de Cliff e speedup com IC 95% por bootstrap."
+    )
+    by_machine = stats.compare_to_control(df, metric="wall_s", group=("machine", "project", "scenario"))
+    same, n_sig = stats.direction_consistency(vs_ctrl, by_machine)
+    c = st.columns(3)
+    c[0].metric("Comparações contra o npm que rejeitam H₀", f"{n_sig} de {len(vs_ctrl)}")
+    c[1].metric(f"Com o mesmo sentido nas {n_machines} máquinas", f"{same} de {n_sig}",
+                help="Consistência entre blocos, não generalização (ameaça C1).")
+    c[2].metric("Máquinas no nível que generalizaria", f"n = {n_machines}",
+                help="Pseudorreplicação: as 10 repetições de uma máquina não são 10 máquinas.")
+    with st.expander("As 7 categorias da pesquisa"):
+        st.dataframe(pd.DataFrame(SEVEN_CATEGORIES, columns=["Categoria", "Classificação"]),
+                     width="stretch", hide_index=True)
+    st.caption("Detalhes: abas Todos × npm (seção 4, por máquina) e Adoção × desempenho (RQ4).")
+
+    # ------------------------------------------------------------ 3. resultados e impacto
+    st.markdown("### 3 · Resultados e impacto")
+    st.plotly_chart(figures.fig_speedup_vs_control(vs_ctrl, log_y=True), width="stretch",
+                    key="presentation_speedup")
+    winners = stats.fastest_by_cell(df, list(MANAGERS))["manager"].value_counts()
+    claims = stats.compare_claims(vs_ctrl)
+    pnpm = vs_ctrl[vs_ctrl["manager"] == "pnpm"]
+    pnpm_wins = int((pnpm["reject"] & (pnpm["speedup"] > 1)).sum())
+    ci = impact.ci_impact_table(df)
+    c = st.columns(4)
+    top, rest = winners.index[0], winners.iloc[1:]
+    c[0].metric("Mais rápido por célula", f"{_label(top)}: {winners.iloc[0]} de {int(winners.sum())}",
+                delta=" · ".join(f"{_label(m)} {n}" for m, n in rest.items()) or None,
+                delta_color="off",
+                help="Menor mediana em cada célula de projeto × cenário.")
+    c[1].metric("pnpm vence o npm", f"{pnpm_wins} de {len(pnpm)} células",
+                delta=f"{_num(pnpm['speedup'].min(), 2)}× a {_num(pnpm['speedup'].max(), 2)}×",
+                delta_color="off")
+    if not claims.empty:
+        below = int((claims["status"] == "Abaixo do anunciado").sum())
+        c[2].metric("Promessas acima do medido", f"{below} de {len(claims)}",
+                    help="O IC 95% medido no Windows 11 fica inteiro abaixo do anunciado (Linux).")
+    if not ci.empty:
+        best = ci.iloc[0]
+        c[3].metric(f"CI no {PROJECTS[impact.DEFAULT_PROJECT]['label']}: {best['label']}",
+                    f"−{_num(best['saved_hours_month'], 2)} h/mês",
+                    delta=f"{impact.DEFAULT_RUNS_PER_DAY} builds/dia contra o npm", delta_color="off")
+    st.success(
+        "**Para quem decide:** CI sem mexer no build → **pnpm** (nunca perde para o npm). Projeto "
+        "grande que aceita PnP → **Yarn Berry PnP** (menos arquivos, CI mais curto). Disco → **pnpm** "
+        "ou **Bun**. Antes de trocar qualquer coisa → **ligar o cache do CI**, que rende mais que a troca."
+    )
+    st.warning(
+        "**O que não dá para afirmar:** que vale para outras máquinas (n = 3), para runners Linux de "
+        "CI, para monorepos ou que download seja uso. Detalhes nas abas Todos × npm, Yarn × Yarn e "
+        "Impacto."
+    )
 
 
 def render_tab_method() -> None:
@@ -840,7 +1129,9 @@ def main() -> None:
     df, source_kind = get_runs()
     render_header(df, source_kind)
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(list(TABS))
+    tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(list(TABS))
+    with tab0:
+        render_tab_presentation(df)
     with tab1:
         render_tab_vs_npm(df)
     with tab2:
